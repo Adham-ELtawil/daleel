@@ -1,7 +1,7 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { accessSync, constants, existsSync, readdirSync, readFileSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, chown, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -9,7 +9,25 @@ import { z } from "zod";
 import { capOutput, mapStatus, RunnerError, type Runner, type RunLimits } from "./runner";
 
 type Command = { command: string; args: string[] };
-export function compileCommand(dir: string): Command {
+export type Sandbox = "bwrap" | "setpriv";
+// setpriv mode: each binary gets its own uid from this range (no passwd entry needed).
+export const SANDBOX_UID_MIN = 60000;
+export const SANDBOX_UID_MAX = 60999;
+export type DropTo = { uid: number; netns: boolean };
+function dropArgs({ uid }: DropTo): string[] {
+  if (!Number.isInteger(uid) || uid < SANDBOX_UID_MIN || uid > SANDBOX_UID_MAX)
+    throw new RunnerError("runner_down", "Invalid sandbox uid");
+  return [
+    "setpriv",
+    `--reuid=${uid}`,
+    `--regid=${uid}`,
+    "--clear-groups",
+    "--no-new-privs",
+    "--inh-caps=-all",
+    "--",
+  ];
+}
+export function compileCommand(dir: string, drop?: DropTo): Command {
   return {
     command: "timeout",
     args: [
@@ -17,7 +35,7 @@ export function compileCommand(dir: string): Command {
       "prlimit",
       "--as=1073741824",
       "--cpu=20",
-      "--",
+      ...(drop ? ["--nproc=64", "--", ...dropArgs(drop)] : ["--"]),
       "g++",
       "-std=c++17",
       "-O2",
@@ -57,7 +75,27 @@ export function nprocLimit(
   // RLIMIT_NPROC counts all threads of the real uid, including those outside the sandbox.
   return Math.max(1024, threads + 256);
 }
-export function runCommand(dir: string, limits: RunLimits, lib64: boolean, nproc: number): Command {
+export function runCommand(
+  dir: string,
+  limits: RunLimits,
+  lib64: boolean,
+  nproc: number,
+  drop?: DropTo,
+): Command {
+  if (drop)
+    return {
+      command: "prlimit",
+      args: [
+        `--as=${limits.memoryMb * 1048576}`,
+        `--cpu=${Math.ceil(limits.timeMs / 1000) + 1}`,
+        `--fsize=${limits.outputKb * 1024}`,
+        `--nproc=${nproc}`,
+        "--",
+        ...(drop.netns ? ["unshare", "--net", "--"] : []),
+        ...dropArgs(drop),
+        join(dir, "a.out"),
+      ],
+    };
   return {
     command: "prlimit",
     args: [
@@ -90,9 +128,13 @@ export function runCommand(dir: string, limits: RunLimits, lib64: boolean, nproc
     ],
   };
 }
-export function localAvailable(): boolean {
+export function localAvailable(
+  sandbox: Sandbox = "bwrap",
+  uid: number = process.getuid?.() ?? -1,
+): boolean {
+  if (sandbox === "setpriv" && uid !== 0) return false;
   try {
-    for (const binary of ["g++", "bwrap", "timeout", "prlimit"])
+    for (const binary of ["g++", sandbox, "timeout", "prlimit"])
       accessSync(`/usr/bin/${binary}`, constants.X_OK);
     return true;
   } catch {
@@ -190,9 +232,45 @@ const limitsSchema = z.object({
   memoryMb: z.number().int().min(1).max(256),
   outputKb: z.number().int().min(1).max(64),
 });
-export function createLocalRunner(): Runner {
-  if (!localAvailable()) throw new RunnerError("runner_down", "Runner dependencies are missing");
+// Kill everything a sandbox uid still runs (a student program may setsid() out of its group).
+export function killUid(uid: number): void {
+  let pids: string[] = [];
+  try {
+    pids = readdirSync("/proc");
+  } catch {
+    return;
+  }
+  for (const pid of pids) {
+    if (!/^\d+$/.test(pid)) continue;
+    try {
+      const status = readFileSync(`/proc/${pid}/status`, "utf8");
+      if (Number(status.match(/^Uid:\s+(\d+)/m)?.[1]) === uid) process.kill(Number(pid), "SIGKILL");
+    } catch {
+      /* Exited meanwhile. */
+    }
+  }
+}
+function netnsAvailable(): boolean {
+  try {
+    return spawnSync("unshare", ["--net", "--", "true"], { timeout: 3000 }).status === 0;
+  } catch {
+    return false;
+  }
+}
+export function createLocalRunner(sandbox: Sandbox = "bwrap"): Runner {
+  if (!localAvailable(sandbox))
+    throw new RunnerError("runner_down", "Runner dependencies are missing");
   const binaries = new Map<string, string>();
+  const uids = new Map<string, number>();
+  const netns = sandbox === "setpriv" && netnsAvailable();
+  const freeUid = () => {
+    const used = new Set(uids.values());
+    for (;;) {
+      const uid =
+        SANDBOX_UID_MIN + Math.floor(Math.random() * (SANDBOX_UID_MAX - SANDBOX_UID_MIN + 1));
+      if (!used.has(uid)) return uid;
+    }
+  };
   return {
     name: "local",
     compile: (source, lang) =>
@@ -200,14 +278,22 @@ export function createLocalRunner(): Runner {
         if (lang !== "cpp17" || Buffer.byteLength(source) > 65536)
           throw new RunnerError("invalid_source", "Invalid runner source");
         const dir = await mkdtemp(join(tmpdir(), "daleel-runner-"));
+        const drop = sandbox === "setpriv" ? { uid: freeUid(), netns } : undefined;
         let retained = false;
         try {
           await writeFile(join(dir, "main.cpp"), source);
-          const result = await execute(compileCommand(dir), "", 20000, 8192);
+          if (drop) {
+            await chown(join(dir, "main.cpp"), drop.uid, drop.uid);
+            await chown(dir, drop.uid, drop.uid);
+            await chmod(dir, 0o700);
+          }
+          const result = await execute(compileCommand(dir, drop), "", 20000, 8192);
+          if (drop) killUid(drop.uid);
           if (result.exitCode !== 0 || result.signal || result.timedOut || result.overflow)
             return { ok: false, output: capOutput(result.stderr || result.stdout, 8192, 30) };
           const binaryId = randomUUID();
           binaries.set(binaryId, dir);
+          if (drop) uids.set(binaryId, drop.uid);
           retained = true;
           return { ok: true, binaryId };
         } finally {
@@ -220,13 +306,17 @@ export function createLocalRunner(): Runner {
           throw new RunnerError("invalid_limits", "Invalid runner limits or input");
         const dir = binaries.get(binaryId);
         if (!dir) throw new RunnerError("invalid_binary", "Unknown runner binary");
+        const uid = uids.get(binaryId);
         const result = await execute(
-          runCommand(dir, limits, existsSync("/lib64"), nprocLimit(process.getuid?.() ?? 0)),
+          uid === undefined
+            ? runCommand(dir, limits, existsSync("/lib64"), nprocLimit(process.getuid?.() ?? 0))
+            : runCommand(dir, limits, true, 64, { uid, netns }),
           input,
           limits.timeMs * 2,
           limits.outputKb * 1024,
         );
-        if (result.stderr.startsWith("bwrap:"))
+        if (uid !== undefined) killUid(uid);
+        if (uid === undefined && result.stderr.startsWith("bwrap:"))
           throw new RunnerError("runner_down", "Runner sandbox could not start");
         return {
           status: mapStatus({ ...result, limitMs: limits.timeMs }),
@@ -239,7 +329,10 @@ export function createLocalRunner(): Runner {
     dispose: async (binaryId) => {
       const dir = binaries.get(binaryId);
       if (dir) {
+        const uid = uids.get(binaryId);
+        if (uid !== undefined) killUid(uid);
         binaries.delete(binaryId);
+        uids.delete(binaryId);
         await rm(dir, { recursive: true, force: true });
       }
     },

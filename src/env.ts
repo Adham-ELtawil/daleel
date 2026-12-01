@@ -13,6 +13,9 @@ export const SessionEnvSchema = z
 
 export const RunnerEnvSchema = z.object({
   RUNNER_PROVIDER: z.enum(["local", "none"]).default("none"),
+  // bwrap: namespaces sandbox (box). setpriv: no namespaces (PaaS); server runs as root and every
+  // compile/run drops to a fresh unprivileged uid with no env, so it cannot read the key or the DB.
+  RUNNER_SANDBOX: z.enum(["bwrap", "setpriv"]).default("bwrap"),
 });
 
 // Parsed by diagnoseStepConfig before any model call; no secrets are included.

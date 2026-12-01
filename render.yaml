@@ -1,0 +1,26 @@
+# Render Blueprint: one free Docker web service. MODEL_API_KEY is set in the dashboard/API (sync: false).
+services:
+  - type: web
+    name: daleel
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./Dockerfile.render
+    dockerContext: .
+    healthCheckPath: /api/health
+    autoDeploy: false
+    envVars:
+      - key: MODEL_API_KEY
+        sync: false
+      - key: ADMIN_TOKEN
+        generateValue: true
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: DAILY_BUDGET_USD
+        value: "5"
+      - key: TOTAL_BUDGET_USD
+        value: "25"
+      - key: MAX_ATTEMPTS_PER_USER_PER_DAY
+        value: "10"
+      - key: IP_RATE_LIMIT_PER_HOUR
+        value: "30"

@@ -4,9 +4,8 @@ import { createNoneRunner } from "./none";
 import type { Runner } from "./runner";
 
 export function createRunner(env: Record<string, string | undefined>): Runner {
-  return RunnerEnvSchema.parse(env).RUNNER_PROVIDER === "local"
-    ? createLocalRunner()
-    : createNoneRunner();
+  const { RUNNER_PROVIDER, RUNNER_SANDBOX } = RunnerEnvSchema.parse(env);
+  return RUNNER_PROVIDER === "local" ? createLocalRunner(RUNNER_SANDBOX) : createNoneRunner();
 }
 export function runnerHealth(env: Record<string, string | undefined>): "ok" | "off" | "down" {
   try {
