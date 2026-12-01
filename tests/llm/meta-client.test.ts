@@ -162,6 +162,18 @@ describe("createMetaClient().callStructured", () => {
     expect(fake.requests).toHaveLength(4);
   });
 
+  it("prints a failed Meta call's status and message to the server log (no request body)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { client } = setup([apiError(400, "Unsupported request parameter")]);
+    await expect(client.callStructured(cfg, messages, opts)).rejects.toBeInstanceOf(MetaApiError);
+    expect(warn).toHaveBeenCalledWith(
+      "meta_api_error",
+      expect.objectContaining({ status: 400, error: expect.stringContaining("Unsupported") }),
+    );
+    expect(JSON.stringify(warn.mock.calls)).not.toContain(messages[0].content as string);
+    warn.mockRestore();
+  });
+
   it("logs a 400 error and rejects without retrying", async () => {
     const message = "Unsupported request parameter";
     const { client, fake, sleep, logCall } = setup([apiError(400, message)]);

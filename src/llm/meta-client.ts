@@ -325,6 +325,15 @@ export function createMetaClient(deps: MetaClientDeps) {
         } catch (err) {
           const status = err instanceof OpenAI.APIError ? (err.status ?? null) : null;
           const message = err instanceof Error ? err.message : String(err);
+          const cause =
+            err instanceof Error && err.cause instanceof Error ? err.cause.message : undefined;
+          // Server log only: status and SDK message (never the request body or headers).
+          console.warn("meta_api_error", {
+            status,
+            kind: err instanceof Error ? err.name : typeof err,
+            error: message.slice(0, 300),
+            ...(cause ? { cause: cause.slice(0, 300) } : {}),
+          });
           await log({
             status: "error",
             httpStatus: status,
