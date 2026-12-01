@@ -9,7 +9,10 @@ import { z } from "zod";
 import { capOutput, mapStatus, RunnerError, type Runner, type RunLimits } from "./runner";
 
 type Command = { command: string; args: string[] };
-export function compileCommand(dir: string): Command {
+// The compiler reads attacker-controlled source (#include, .incbin), so it runs in the same kind
+// of bwrap sandbox as the program: read-only toolchain, only the work dir mounted (as /work),
+// no host /proc, no network, and an empty environment.
+export function compileCommand(dir: string, lib64: boolean): Command {
   return {
     command: "timeout",
     args: [
@@ -17,7 +20,38 @@ export function compileCommand(dir: string): Command {
       "prlimit",
       "--as=1073741824",
       "--cpu=20",
+      "--fsize=67108864",
       "--",
+      "bwrap",
+      "--ro-bind",
+      "/usr",
+      "/usr",
+      "--ro-bind",
+      "/lib",
+      "/lib",
+      ...(lib64 ? ["--ro-bind", "/lib64", "/lib64"] : []),
+      "--ro-bind-try",
+      "/etc/alternatives",
+      "/etc/alternatives",
+      "--bind",
+      dir,
+      "/work",
+      "--tmpfs",
+      "/tmp",
+      "--dev",
+      "/dev",
+      "--unshare-all",
+      "--die-with-parent",
+      "--new-session",
+      "--clearenv",
+      "--setenv",
+      "PATH",
+      "/usr/bin:/bin",
+      "--setenv",
+      "TMPDIR",
+      "/tmp",
+      "--chdir",
+      "/work",
       "g++",
       "-std=c++17",
       "-O2",
@@ -25,8 +59,8 @@ export function compileCommand(dir: string): Command {
       // Codeforces compiles with ONLINE_JUDGE; local freopen guards must not hide stdout.
       "-DONLINE_JUDGE",
       "-o",
-      join(dir, "a.out"),
-      join(dir, "main.cpp"),
+      "/work/a.out",
+      "/work/main.cpp",
     ],
   };
 }
@@ -203,7 +237,9 @@ export function createLocalRunner(): Runner {
         let retained = false;
         try {
           await writeFile(join(dir, "main.cpp"), source);
-          const result = await execute(compileCommand(dir), "", 20000, 8192);
+          const result = await execute(compileCommand(dir, existsSync("/lib64")), "", 20000, 8192);
+          if (result.stderr.startsWith("bwrap:"))
+            throw new RunnerError("runner_down", "Compile sandbox could not start");
           if (result.exitCode !== 0 || result.signal || result.timedOut || result.overflow)
             return { ok: false, output: capOutput(result.stderr || result.stdout, 8192, 30) };
           const binaryId = randomUUID();

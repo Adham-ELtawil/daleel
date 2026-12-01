@@ -13,26 +13,67 @@ async function local() {
   );
   return import("@/src/runner/local");
 }
-it("builds compile argv with timeout, AS/CPU limits and C++17", async () => {
-  expect((await local()).compileCommand("/tmp/test dir;$(touch nope)")).toEqual({
-    command: "timeout",
-    args: [
-      "20s",
-      "prlimit",
-      "--as=1073741824",
-      "--cpu=20",
-      "--",
-      "g++",
-      "-std=c++17",
-      "-O2",
-      "-pipe",
-      "-DONLINE_JUDGE",
-      "-o",
-      "/tmp/test dir;$(touch nope)/a.out",
-      "/tmp/test dir;$(touch nope)/main.cpp",
-    ],
-  });
-});
+it.each([false, true])(
+  "builds compile argv inside bwrap (lib64=%s): limits, C++17, only the work dir visible",
+  async (lib64) => {
+    const dir = "/tmp/test dir;$(touch nope)";
+    const invocation = (await local()).compileCommand(dir, lib64);
+    expect(invocation).toEqual({
+      command: "timeout",
+      args: [
+        "20s",
+        "prlimit",
+        "--as=1073741824",
+        "--cpu=20",
+        "--fsize=67108864",
+        "--",
+        "bwrap",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--ro-bind",
+        "/lib",
+        "/lib",
+        ...(lib64 ? ["--ro-bind", "/lib64", "/lib64"] : []),
+        "--ro-bind-try",
+        "/etc/alternatives",
+        "/etc/alternatives",
+        "--bind",
+        dir,
+        "/work",
+        "--tmpfs",
+        "/tmp",
+        "--dev",
+        "/dev",
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--setenv",
+        "PATH",
+        "/usr/bin:/bin",
+        "--setenv",
+        "TMPDIR",
+        "/tmp",
+        "--chdir",
+        "/work",
+        "g++",
+        "-std=c++17",
+        "-O2",
+        "-pipe",
+        "-DONLINE_JUDGE",
+        "-o",
+        "/work/a.out",
+        "/work/main.cpp",
+      ],
+    });
+    // No host /proc, app dir, data dir, /workspace or /home inside the compile sandbox.
+    for (const path of ["/proc", "/workspace", "/home", "/etc", process.cwd()])
+      expect(invocation.args).not.toContain(path);
+    expect(invocation.args).not.toContain("sh");
+    expect(invocation.args).not.toContain("-c");
+  },
+);
 it.each([false, true])(
   "builds isolated run argv with lib64=%s, without shell interpolation",
   async (lib64) => {
