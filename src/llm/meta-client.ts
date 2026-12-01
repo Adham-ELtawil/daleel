@@ -333,6 +333,16 @@ export function createMetaClient(deps: MetaClientDeps) {
             kind: err instanceof Error ? err.name : typeof err,
             error: message.slice(0, 300),
             ...(cause ? { cause: cause.slice(0, 300) } : {}),
+            ...(err instanceof OpenAI.APIError
+              ? {
+                  requestId: err.requestID ?? null,
+                  headers: Object.fromEntries(
+                    [...(err.headers?.entries?.() ?? [])].filter(([name]) =>
+                      /request-id|trace|debug|region|date|server|via/i.test(name),
+                    ),
+                  ),
+                }
+              : {}),
           });
           await log({
             status: "error",
